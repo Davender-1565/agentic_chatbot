@@ -4,20 +4,40 @@ from langchain_core.messages import BaseMessage
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 # from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
+# async version
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langchain_mcp_adapters.client import MultiServerMCPClient
+
 from langgraph.graph.message import add_messages
 
 from dotenv import load_dotenv
 import os
 import sqlite3
-
+import aiosqlite
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_community.tools import DuckDuckGoSearchRun
-from langchain_core.tools import tool
+from langchain_core.tools import tool, BaseTool
 import requests
+import asyncio
+import threading
 import time
 
-
 load_dotenv()
+
+# Dedicated async loop for backend tasks
+_ASYNC_LOOP = asyncio.new_event_loop()
+_ASYNC_THREAD = threading.Thread(target=_ASYNC_LOOP.run_forever, daemon=True)
+_ASYNC_THREAD.start()
+
+def _submit_async(coro):
+    return asyncio.run_coroutine_threadsafe(coro, _ASYNC_LOOP)
+
+def run_async(coro):
+    return _submit_async(coro).result()
+
+def submit_async_task(coro):
+    """Schedule a coroutine on the backend event loop."""
+    return _submit_async(coro)
 
 #Tools
 def safe_duckduckgo_search(query: str) -> str:
@@ -104,11 +124,10 @@ llm = ChatNVIDIA(
         timeout=120,
         api_key=os.getenv("NVIDIA_API_KEY")
     )
-print(llm)
-print(llm.model)
+
+
 llm_with_tools = llm.bind_tools(tools)
 
-print(llm_with_tools)
 
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
