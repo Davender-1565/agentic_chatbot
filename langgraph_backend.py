@@ -114,7 +114,6 @@ def get_stock_price(symbol: str) -> dict:
     r = requests.get(url)
     return r.json()
 
-tools = [duckduckgo_search, get_stock_price, calculator]
 
 nvidia_api_key = os.getenv("NVIDIA_API_KEY")
 
@@ -125,14 +124,32 @@ llm = ChatNVIDIA(
         api_key=os.getenv("NVIDIA_API_KEY")
     )
 
+client = MultiServerMCPClient(
+    {
+        "expense": {
+            "transport": "streamable_http",  # if this fails, try "sse"
+            "url": "https://expense-tracker-dav.fastmcp.app/mcp"
+        }
+    }
+)
 
-llm_with_tools = llm.bind_tools(tools)
+def load_mcp_tools() -> list[BaseTool]:
+    try:
+        return run_async(client.get_tools())
+    except Exception:
+        return []
+
+
+mcp_tools = load_mcp_tools()
+
+tools = [duckduckgo_search, get_stock_price, calculator, *mcp_tools]
+llm_with_tools = llm.bind_tools(tools) if tools else llm
 
 
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
-def chat_node(state: ChatState):
+async def chat_node(state: ChatState):
     """ LLM node that may answer or request a tool call """
     messages = state['messages']
     # response =llm_with_tools.invoke(messages)
@@ -144,37 +161,46 @@ def chat_node(state: ChatState):
     print("\n========== DEBUG LLM ==========")
     print(llm_with_tools)
 
-    response = llm_with_tools.invoke(messages)
+    response =await llm_with_tools.ainvoke(messages)
 
     print("\n========== LLM RESPONSE ==========")
     print(response)
     return {"messages": [response]}
 
-tool_node= ToolNode(tools)
+tool_node= ToolNode(tools) if tools else None
+
+async def _init_checkpointer():
+    conn=await aiosqlite.connect(database="chatbot.db")
+    return AsyncSqliteSaver(conn)
+
 
 # Checkpointer
 #checkpointer = InMemorySaver()
-
-conn=sqlite3.connect(database='chatbot.db', check_same_thread=False)
-checkpointer=SqliteSaver(conn=conn)
+checkpointer = run_async(_init_checkpointer())
 
 
 graph = StateGraph(ChatState)
 graph.add_node("chat_node", chat_node)
-graph.add_node("tools", tool_node)
-
 graph.add_edge(START, "chat_node")
 
-# If the LLM asked for a tool, go to ToolNode; else finish
-graph.add_conditional_edges("chat_node",tools_condition)
+graph.add_node("tools", tool_node)
 
-graph.add_edge("tools", "chat_node")
+if tool_node:
+    graph.add_node("tools", tool_node)
+    # If the LLM asked for a tool, go to ToolNode; else finish
+    graph.add_conditional_edges("chat_node", tools_condition)
+    graph.add_edge("tools", "chat_node")
+else:
+    graph.add_edge("chat_node", END)
 
 chatbot = graph.compile(checkpointer=checkpointer)
 
-def retrieve_all_threads():
+async def _alist_threads():
     all_threads = set()
-    for checkpoint in checkpointer.list(None):
-        all_threads.add(checkpoint.config['configurable']['thread_id'])
-
+    async for checkpoint in checkpointer.alist(None):
+        all_threads.add(checkpoint.config["configurable"]["thread_id"])
     return list(all_threads)
+
+
+def retrieve_all_threads():
+    return run_async(_alist_threads())
