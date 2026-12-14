@@ -1,6 +1,6 @@
 import streamlit as st
-from langgraph_backend import chatbot, retrieve_all_threads
-from langchain_core.messages import HumanMessage, AIMessage
+from langgraph_backend import chatbot, retrieve_all_threads, submit_async_task
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 import uuid
 import queue
 
@@ -66,7 +66,7 @@ if 'thread_labels' not in st.session_state:
 
 
 # sidebar UI
-st.sidebar.title('Langgraph Chatbot')
+st.sidebar.title('Langgraph MCP Chatbot')
 if st.sidebar.button('New chat'):
     reset_chat()
 
@@ -120,15 +120,59 @@ if user_input:
         "run_name": "chat_turn",
     }
     with st.chat_message('assistant'):
+        # Use a mutable holder so the generator can set/modify it
+        status_holder = {"box": None}
+
         def ai_only_stream():
-            for message_chunk, metadata in chatbot.stream(
-        {"messages": [HumanMessage(content=user_input)]},
-        config=CONFIG,
-        stream_mode="messages"):
+            event_queue: queue.Queue = queue.Queue()
+            async def run_stream():
+                try:
+                    async for message_chunk, metadata in chatbot.astream(
+                        {"messages": [HumanMessage(content=user_input)]},
+                        config=CONFIG,
+                        stream_mode="messages",
+                    ):
+                        event_queue.put((message_chunk, metadata))
+                except Exception as exc:
+                    event_queue.put(("error", exc))
+                finally:
+                    event_queue.put(None)
+
+            submit_async_task(run_stream())
+
+            while True:
+                item = event_queue.get()
+                if item is None:
+                    break
+                message_chunk, metadata = item
+                if message_chunk == "error":
+                    raise metadata
+
+                # Lazily create & update the SAME status container when any tool runs
+                if isinstance(message_chunk, ToolMessage):
+                    tool_name = getattr(message_chunk, "name", "tool")
+                    if status_holder["box"] is None:
+                        status_holder["box"] = st.status(
+                            f"Using `{tool_name}` …", expanded=True
+                        )
+                    else:
+                        status_holder["box"].update(
+                            label=f"Using `{tool_name}` …",
+                            state="running",
+                            expanded=True,
+                        )
+
+                # Stream ONLY assistant tokens
                 if isinstance(message_chunk, AIMessage):
-                    #yield only assistant tokens
                     yield message_chunk.content
+
         ai_message = st.write_stream(ai_only_stream())
+
+        # Finalize only if a tool was actually used
+        if status_holder["box"] is not None:
+            status_holder["box"].update(
+                label="Tool finished", state="complete", expanded=False
+            )
         
     st.session_state['message_history'].append({'role': 'assistant', 'content': ai_message})
 
