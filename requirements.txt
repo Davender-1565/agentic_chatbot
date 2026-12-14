@@ -1,0 +1,8 @@
+
+langchain>=1.0.0,<2.0.0
+langgraph>=1.0.0,<2.0.0
+langchain-nvidia-ai-endpoints>=1.5.0,<2.0.0
+dotenv
+streamlit
+langgraph-checkpoint-sqlite
+langchain_community

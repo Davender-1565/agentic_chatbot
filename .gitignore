@@ -1,0 +1,8 @@
+.env
+chatbot_env/
+chatbot_env2/
+
+__pycache__/
+
+chatbot.db
+chatbot.db-*
