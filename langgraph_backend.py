@@ -130,6 +130,14 @@ client = MultiServerMCPClient(
             "transport": "streamable_http",  # if this fails, try "sse"
             "url": "https://expense-tracker-dav.fastmcp.app/mcp"
         }
+    ,
+    "manim-server": {
+        "transport": "stdio",
+        "command": "C:\\Python315\\python.exe",
+        "args": [
+            "C:\\Users\\olw08\\OneDrive - ORMAE\\Desktop\\manim-mcp-server\\src\\manim_server.py"],
+            "env": {"MANIM_EXECUTABLE": "C:\\Users\\olw08\\AppData\\Roaming\\Python\\Python315\\Scripts\\manim.exe"}
+    }
     }
 )
 
