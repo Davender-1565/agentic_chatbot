@@ -183,8 +183,6 @@ graph = StateGraph(ChatState)
 graph.add_node("chat_node", chat_node)
 graph.add_edge(START, "chat_node")
 
-graph.add_node("tools", tool_node)
-
 if tool_node:
     graph.add_node("tools", tool_node)
     # If the LLM asked for a tool, go to ToolNode; else finish
