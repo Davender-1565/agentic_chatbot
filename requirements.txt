@@ -6,3 +6,4 @@ dotenv
 streamlit
 langgraph-checkpoint-sqlite
 langchain_community
+langchain_mcp_adapters
