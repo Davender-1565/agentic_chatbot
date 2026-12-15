@@ -1,6 +1,6 @@
 from langgraph.graph import StateGraph, START, END
 from typing import TypedDict, Annotated, Literal
-from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 from datetime import datetime
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 # from langgraph.checkpoint.memory import InMemorySaver
@@ -313,11 +313,13 @@ async def async_tool_node(state: ChatState):
                 result_str = f"Error: {e}"
                 print(f"    Error: {e}")
 
-        tool_messages.append({
-            "role": "tool",
-            "content": result_str,
-            "tool_call_id": call_id,
-        })
+        # Return real ToolMessage objects (not dicts): stream_mode="messages" only
+        # streams message objects, and the frontend needs `.name` for the status box.
+        tool_messages.append(ToolMessage(
+            content=result_str,
+            tool_call_id=call_id,
+            name=name,
+        ))
 
     return {"messages": tool_messages}
 

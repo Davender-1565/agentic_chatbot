@@ -91,6 +91,11 @@ for thread_id in st.session_state['chat_threads'][::-1]:
 # loading the conversation history
 for message in st.session_state['message_history']:
     with st.chat_message(message['role']):
+        if message.get('tools'):
+            st.status(
+                "Used " + ", ".join(f"`{t}`" for t in message['tools']),
+                state="complete", expanded=False,
+            )
         if message.get('type') == 'manim_video':
             st.video(message['content'])
         else:
@@ -125,6 +130,7 @@ if user_input:
     with st.chat_message('assistant'):
         # Use a mutable holder so the generator can set/modify it
         status_holder = {"box": None}
+        tools_used = []  # tool names used this turn (kept in history so they survive st.rerun)
 
         def ai_only_stream():
             event_queue: queue.Queue = queue.Queue()
@@ -151,19 +157,36 @@ if user_input:
                 if message_chunk == "error":
                     raise metadata
 
-                # Lazily create & update the SAME status container when any tool runs
+                # Show the status box as soon as the model STARTS a tool call
+                # (tool_call_chunks carry the tool name), not only after it finishes.
+                if isinstance(message_chunk, AIMessage):
+                    for tcc in getattr(message_chunk, "tool_call_chunks", None) or []:
+                        tool_name = tcc.get("name")
+                        if not tool_name:
+                            continue
+                        if tool_name not in tools_used:
+                            tools_used.append(tool_name)
+                        if status_holder["box"] is None:
+                            status_holder["box"] = st.status(
+                                f"Using `{tool_name}` …", expanded=True
+                            )
+                        else:
+                            status_holder["box"].update(
+                                label=f"Using `{tool_name}` …",
+                                state="running",
+                                expanded=True,
+                            )
+
+                # Tool finished: note it inside the same status box
                 if isinstance(message_chunk, ToolMessage):
-                    tool_name = getattr(message_chunk, "name", "tool")
+                    tool_name = getattr(message_chunk, "name", None) or "tool"
+                    if tool_name not in tools_used:
+                        tools_used.append(tool_name)
                     if status_holder["box"] is None:
                         status_holder["box"] = st.status(
                             f"Using `{tool_name}` …", expanded=True
                         )
-                    else:
-                        status_holder["box"].update(
-                            label=f"Using `{tool_name}` …",
-                            state="running",
-                            expanded=True,
-                        )
+                    status_holder["box"].write(f" `{tool_name}` finished")
 
                 # Stream ONLY assistant tokens
                 if isinstance(message_chunk, AIMessage):
@@ -174,8 +197,10 @@ if user_input:
         # Finalize only if a tool was actually used
         if status_holder["box"] is not None:
             status_holder["box"].update(
-                label="Tool finished", state="complete", expanded=False
+                label="Used " + ", ".join(f"`{t}`" for t in tools_used),
+                state="complete", expanded=False
             )
+    _turn_start_idx = len(st.session_state['message_history'])
 
     # --- NEW: fetch latest backend state and render manim video if present ---
     import json, os
@@ -260,6 +285,10 @@ if user_input:
         )
         print(f"[Video] Could not fetch backend state: {e}")
     # ------------------------------------------------------------------------
+
+    # Remember which tools this turn used, so the status survives the rerun below
+    if tools_used and len(st.session_state['message_history']) > _turn_start_idx:
+        st.session_state['message_history'][_turn_start_idx]['tools'] = tools_used
 
     # Redraw immediately so sidebar shows the new thread with label
     st.rerun()
