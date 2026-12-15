@@ -91,7 +91,10 @@ for thread_id in st.session_state['chat_threads'][::-1]:
 # loading the conversation history
 for message in st.session_state['message_history']:
     with st.chat_message(message['role']):
-        st.text(message['content'])
+        if message.get('type') == 'manim_video':
+            st.video(message['content'])
+        else:
+            st.markdown(message['content'])
 
 #{'role': 'user', 'content': 'Hi'}
 #{'role': 'assistant', 'content': 'Hello'}
@@ -109,7 +112,7 @@ if user_input:
     # first add the message to message_history
     st.session_state['message_history'].append({'role': 'user', 'content': user_input})
     with st.chat_message('user'):
-        st.text(user_input)
+        st.markdown(user_input)
 
     #CONFIG= {'configurable': {'thread_id': st.session_state['thread_id']}}
     CONFIG = {
@@ -173,8 +176,90 @@ if user_input:
             status_holder["box"].update(
                 label="Tool finished", state="complete", expanded=False
             )
-        
-    st.session_state['message_history'].append({'role': 'assistant', 'content': ai_message})
+
+    # --- NEW: fetch latest backend state and render manim video if present ---
+    import json, os
+    video_path = None
+    try:
+        # The checkpointer is async (AsyncSqliteSaver), so the sync get_state() fails;
+        # run aget_state() on the backend loop instead.
+        latest_state = submit_async_task(chatbot.aget_state(
+            config={'configurable': {'thread_id': st.session_state["thread_id"]}}
+        )).result()
+        state_values = latest_state.values or {}
+        messages_in_state = state_values.get('messages', [])
+
+        import re
+        _VIDEO_RE = re.compile(r"([A-Za-z]:[\\/][^\n'\"]*?\.(?:mp4|mov|webm|mkv|avi))", re.IGNORECASE)
+
+        def _extract_video_path(text):
+            """Try to extract a video file path from plain text or JSON content."""
+            if not text or not isinstance(text, str):
+                return None
+            text = text.strip()
+            # Absolute Windows path anywhere in the text (handles spaces and
+            # paths embedded in "[{'type': 'text', 'text': '...'}]" tool output).
+            for m in _VIDEO_RE.finditer(text.replace("\\\\", "\\")):
+                if os.path.exists(m.group(1)):
+                    return m.group(1)
+            # Direct file path
+            if text.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                return text if os.path.exists(text) else None
+            # Contains a videos folder path
+            if "videos" in text.lower():
+                for token in text.split():
+                    if token.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                        return token if os.path.exists(token) else None
+            # JSON payload
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    for key in ("path", "video_path", "file", "output", "result", "video"):
+                        val = obj.get(key)
+                        if val and isinstance(val, str) and val.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                            return val if os.path.exists(val) else None
+                    # recursive search
+                    for val in obj.values():
+                        if isinstance(val, str) and val.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                            return val if os.path.exists(val) else None
+                elif isinstance(obj, list):
+                    for item in obj:
+                        if isinstance(item, str) and item.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+                            return item if os.path.exists(item) else None
+            except (json.JSONDecodeError, TypeError):
+                pass
+            return None
+
+        # Only look at the current turn (after the last user message), so an
+        # older video in this thread is not shown again on every reply.
+        for msg in reversed(messages_in_state):
+            if isinstance(msg, HumanMessage):
+                break
+            content = getattr(msg, "content", None)
+            candidate = _extract_video_path(content)
+            if candidate:
+                video_path = candidate
+                break
+
+        if video_path:
+            st.session_state['message_history'].append(
+                {'role': 'assistant', 'content': ai_message}
+            )
+            st.session_state['message_history'].append({
+                'role': 'assistant',
+                'content': video_path,
+                'type': 'manim_video'
+            })
+        else:
+            st.session_state['message_history'].append(
+                {'role': 'assistant', 'content': ai_message}
+            )
+    except Exception as e:
+        st.session_state['message_history'].append(
+            {'role': 'assistant', 'content': ai_message}
+        )
+        print(f"[Video] Could not fetch backend state: {e}")
+    # ------------------------------------------------------------------------
 
     # Redraw immediately so sidebar shows the new thread with label
     st.rerun()

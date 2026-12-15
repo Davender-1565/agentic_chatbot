@@ -1,6 +1,7 @@
 from langgraph.graph import StateGraph, START, END
-from typing import TypedDict, Annotated
-from langchain_core.messages import BaseMessage
+from typing import TypedDict, Annotated, Literal
+from langchain_core.messages import BaseMessage, SystemMessage
+from datetime import datetime
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 # from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -14,7 +15,7 @@ from dotenv import load_dotenv
 import os
 import sqlite3
 import aiosqlite
-from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.prebuilt import ToolNode
 from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_core.tools import tool, BaseTool
 import requests
@@ -39,7 +40,9 @@ def submit_async_task(coro):
     """Schedule a coroutine on the backend event loop."""
     return _submit_async(coro)
 
-#Tools
+# ---------------------------------------------------------------------------
+# Local tools
+# ---------------------------------------------------------------------------
 def safe_duckduckgo_search(query: str) -> str:
     """
     DuckDuckGo search wrapped with timeout, retry and graceful error handling.
@@ -115,15 +118,22 @@ def get_stock_price(symbol: str) -> dict:
     return r.json()
 
 
+# ---------------------------------------------------------------------------
+# LLM
+# ---------------------------------------------------------------------------
 nvidia_api_key = os.getenv("NVIDIA_API_KEY")
 
 llm = ChatNVIDIA(
         model="nvidia/nemotron-3-ultra-550b-a55b",
         temperature=0,
         timeout=120,
+        max_tokens=8192,  # default (1024) truncates long answers / long Manim scripts
         api_key=os.getenv("NVIDIA_API_KEY")
     )
 
+# ---------------------------------------------------------------------------
+# MCP client (expense + local manim-server)
+# ---------------------------------------------------------------------------
 client = MultiServerMCPClient(
     {
         "expense": {
@@ -141,6 +151,9 @@ client = MultiServerMCPClient(
     }
 )
 
+# ---------------------------------------------------------------------------
+# MCP tool loading
+# ---------------------------------------------------------------------------
 def load_mcp_tools() -> list[BaseTool]:
     try:
         return run_async(client.get_tools())
@@ -153,9 +166,38 @@ mcp_tools = load_mcp_tools()
 tools = [duckduckgo_search, get_stock_price, calculator, *mcp_tools]
 llm_with_tools = llm.bind_tools(tools) if tools else llm
 
+print(f"\n[INFO] Total tools bound to LLM: {len(tools)}")
+for t in tools:
+    print(f"    - {getattr(t, 'name', str(t))}")
 
+
+# ---------------------------------------------------------------------------
+# Custom routing: detect tool_calls and route to 'tools' node
+# ---------------------------------------------------------------------------
+def _route_tools(state: ChatState) -> Literal["tools", "__end__"]:
+    """Route to tools node if the last message has tool_calls, else end."""
+    messages = state.get("messages", [])
+    if not messages:
+        return "__end__"
+    last_msg = messages[-1]
+    tool_calls = getattr(last_msg, "tool_calls", None)
+    if tool_calls:
+        print(f"\n========== ROUTING: {len(tool_calls)} tool_call(s) detected -> going to 'tools' node ==========")
+        for tc in tool_calls:
+            name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+            args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+            print(f"    Tool: {name}, args: {args}")
+        return "tools"
+    print("\n========== ROUTING: no tool_calls -> going to END ==========")
+    return "__end__"
+
+
+# ---------------------------------------------------------------------------
+# Graph state
+# ---------------------------------------------------------------------------
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+
 
 async def chat_node(state: ChatState):
     """ LLM node that may answer or request a tool call """
@@ -169,38 +211,151 @@ async def chat_node(state: ChatState):
     print("\n========== DEBUG LLM ==========")
     print(llm_with_tools)
 
-    response =await llm_with_tools.ainvoke(messages)
+    # The model does not know today's date (its training data is older), so it
+    # assumes an earlier year. Prepend a fresh system message with the real date
+    # on every call; it is NOT stored in the graph state / checkpoint.
+    now = datetime.now().astimezone()
+    system_msg = SystemMessage(content=(
+        f"Current date and time: {now.strftime('%A, %d %B %Y, %H:%M %Z')}. "
+        "Treat this as the real present date. Your training data may be older, so "
+        "do not assume an earlier year; events dated before today are in the past, "
+        "and recent dates in tool results are real, not future or simulated."
+    ))
+    response = await llm_with_tools.ainvoke([system_msg, *messages])
 
     print("\n========== LLM RESPONSE ==========")
     print(response)
-    return {"messages": [response]}
 
-tool_node= ToolNode(tools) if tools else None
+    # --- Capture manim tool name so frontend can match tool result and display video ---
+    ai_content = getattr(response, "content", "") or ""
+    tool_calls = getattr(response, "tool_calls", None) or []
 
+    manim_tool_name = None
+    for tc in tool_calls:
+        name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+        if name and "manim" in str(name).lower():
+            manim_tool_name = name
+            break
+
+    extra_kwargs = {}
+    if manim_tool_name:
+        extra_kwargs["manim_tool"] = manim_tool_name
+
+    return {"messages": [response], **extra_kwargs}
+    # -------------------------------------------------------------------------------
+
+tool_node = ToolNode(tools) if tools else None
+
+# ---------------------------------------------------------------------------
+# Dedicated event loop for MCP tool calls (avoids stdio transport deadlocks)
+# ---------------------------------------------------------------------------
+_MCP_LOOP = asyncio.new_event_loop()
+_MCP_THREAD = threading.Thread(target=_MCP_LOOP.run_forever, daemon=True)
+_MCP_THREAD.start()
+
+
+def _call_mcp_tool(tool_obj, args):
+    """Call tool.ainvoke() on the dedicated MCP loop, avoiding deadlocks."""
+    future = asyncio.run_coroutine_threadsafe(tool_obj.ainvoke(args), _MCP_LOOP)
+    return future.result(timeout=300)  # 5 minute timeout (manim server caps renders at 240s)
+
+
+# Custom async tool node that properly awaits async MCP tools
+async def async_tool_node(state: ChatState):
+    """Execute tool calls from the last AI message.
+
+    MCP tools from langchain-mcp-adapters are async-only and use stdio
+    transport. We call tool.ainvoke() on a dedicated event loop running
+    in its own thread to avoid event loop deadlocks.
+    """
+    import asyncio as _asyncio
+
+    messages = state.get("messages", [])
+    if not messages:
+        return {"messages": []}
+    last_msg = messages[-1]
+    tool_calls = getattr(last_msg, "tool_calls", None) or []
+
+    tool_messages = []
+    for tc in tool_calls:
+        name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+        args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+        call_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+
+        print(f"\n========== EXECUTING TOOL: {name} ==========")
+        print(f"    Args: {str(args)[:200]}...")
+
+        result_str = None
+
+        # Find the tool object
+        tool_obj = None
+        for t in tools:
+            tname = getattr(t, "name", None)
+            if tname == name:
+                tool_obj = t
+                break
+
+        if tool_obj is None:
+            result_str = f"Error: tool '{name}' not found"
+        else:
+            # Call ainvoke on the dedicated MCP loop via thread-safe future
+            try:
+                loop = _asyncio.get_event_loop()
+                result = await loop.run_in_executor(
+                    None, _call_mcp_tool, tool_obj, args
+                )
+                result_str = str(result)
+                print(f"    Result: {result_str[:500]}...")
+            except _asyncio.TimeoutError:
+                result_str = "Error: tool execution timed out (300s)"
+                print(f"    Timeout: {name}")
+            except Exception as e:
+                result_str = f"Error: {e}"
+                print(f"    Error: {e}")
+
+        tool_messages.append({
+            "role": "tool",
+            "content": result_str,
+            "tool_call_id": call_id,
+        })
+
+    return {"messages": tool_messages}
+
+
+# ---------------------------------------------------------------------------
+# Checkpointer
+# ---------------------------------------------------------------------------
 async def _init_checkpointer():
-    conn=await aiosqlite.connect(database="chatbot.db")
+    conn = await aiosqlite.connect(database="chatbot.db")
     return AsyncSqliteSaver(conn)
 
 
 # Checkpointer
-#checkpointer = InMemorySaver()
+# checkpointer = InMemorySaver()
 checkpointer = run_async(_init_checkpointer())
 
 
+# ---------------------------------------------------------------------------
+# Graph
+# ---------------------------------------------------------------------------
 graph = StateGraph(ChatState)
 graph.add_node("chat_node", chat_node)
 graph.add_edge(START, "chat_node")
 
 if tool_node:
-    graph.add_node("tools", tool_node)
+    graph.add_node("tools", async_tool_node)
     # If the LLM asked for a tool, go to ToolNode; else finish
-    graph.add_conditional_edges("chat_node", tools_condition)
+    graph.add_conditional_edges("chat_node", _route_tools)
     graph.add_edge("tools", "chat_node")
 else:
     graph.add_edge("chat_node", END)
 
 chatbot = graph.compile(checkpointer=checkpointer)
 
+
+# ---------------------------------------------------------------------------
+# Thread helpers
+# ---------------------------------------------------------------------------
 async def _alist_threads():
     all_threads = set()
     async for checkpoint in checkpointer.alist(None):
