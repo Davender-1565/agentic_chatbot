@@ -113,6 +113,11 @@ if user_input:
     if current_tid and current_tid not in st.session_state['chat_threads']:
         add_thread(current_tid)
         set_thread_label(current_tid, user_input[:30] + ("..." if len(user_input) > 30 else ""))
+    elif current_tid:
+        # Continuing an older chat: move it to the top (end of the list, since the
+        # sidebar renders reversed), matching the order you get after a reload.
+        st.session_state['chat_threads'].remove(current_tid)
+        st.session_state['chat_threads'].append(current_tid)
 
     # first add the message to message_history
     st.session_state['message_history'].append({'role': 'user', 'content': user_input})

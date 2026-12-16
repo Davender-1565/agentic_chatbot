@@ -359,10 +359,19 @@ chatbot = graph.compile(checkpointer=checkpointer)
 # Thread helpers
 # ---------------------------------------------------------------------------
 async def _alist_threads():
-    all_threads = set()
+    """Return thread ids ordered OLDEST -> NEWEST by last activity.
+
+    alist() yields checkpoints newest-first (ORDER BY checkpoint_id DESC, and
+    checkpoint ids are time-ordered), so the first time we see a thread is its
+    most recent activity. A set() here lost that order, hence the random sidebar.
+    The frontend renders the list reversed, so the newest chat ends up on top.
+    """
+    newest_first = {}  # dict keeps insertion order
     async for checkpoint in checkpointer.alist(None):
-        all_threads.add(checkpoint.config["configurable"]["thread_id"])
-    return list(all_threads)
+        tid = checkpoint.config["configurable"]["thread_id"]
+        if tid not in newest_first:
+            newest_first[tid] = True
+    return list(reversed(list(newest_first)))
 
 
 def retrieve_all_threads():
