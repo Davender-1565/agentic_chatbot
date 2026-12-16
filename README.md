@@ -72,9 +72,10 @@ chatbot/
 ├── requirements.txt
 ├── .env                      # API keys (not committed)
 ├── chatbot.db                # Conversation history (created automatically, not committed)
-├── base_chatbot.ipynb                # Notebook: a basic LangGraph chatbot
-├── chatbot_with_persistence.ipynb    # Notebook: adding checkpoint persistence
-└── persistence_notebook.ipynb        # Notebook: persistence experiments
+└── notebooks/                # Learning notebooks (reference only, not used by the app)
+    ├── base_chatbot.ipynb               # A basic LangGraph chatbot
+    ├── chatbot_with_persistence.ipynb   # Adding checkpoint persistence
+    └── persistence_notebook.ipynb       # Persistence experiments
 ```
 
 ---
