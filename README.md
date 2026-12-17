@@ -2,8 +2,9 @@
 
 A multi-tool AI chatbot built with **LangGraph** and **Streamlit**, powered by NVIDIA's
 **Nemotron 3 Ultra** model. It can search the web, check stock prices, do arithmetic,
-track expenses through a remote **MCP** server, and render **Manim animation videos**
-through a local MCP server, then play them right in the chat.
+track expenses through a remote **MCP** server, answer questions about **PDFs you upload**
+(RAG), and render **Manim animation videos** through a local MCP server, then play them
+right in the chat.
 
 Conversations are saved to SQLite, so they survive page reloads and restarts.
 
@@ -18,6 +19,8 @@ Conversations are saved to SQLite, so they survive page reloads and restarts.
 - **MCP integration** via `langchain-mcp-adapters`:
   - `expense`: a remote expense tracker (streamable HTTP)
   - `manim-server`: a local server that renders Manim scenes to MP4 (stdio)
+- **Chat with your PDFs (RAG)**: upload a PDF in the sidebar and ask about it; answers
+  cite the file and page. Each chat has its own documents, saved to disk
 - **In-chat video playback**: when Manim renders a video, it appears under the reply
 - **Date-aware answers**: the current date is given to the model on every call, so it
   doesn't mistake recent news for "future" events
@@ -28,6 +31,7 @@ Conversations are saved to SQLite, so they survive page reloads and restarts.
 |------|--------|--------------|
 | `duckduckgo_search` | local | Web search for news and current information (with retries) |
 | `get_stock_price` | local | Latest stock quote from Alpha Vantage |
+| `rag_tool` | local | Searches the PDFs uploaded to the current chat and returns the best passages |
 | `calculator` | local | `add`, `sub`, `mul`, `div` on two numbers |
 | `add_expense`, `list_expenses`, `summarize` | `expense` MCP server | Record and summarize expenses |
 | `execute_manim_code`, `cleanup_manim_temp_dir` | `manim-server` MCP server | Render a Manim scene to MP4 |
@@ -61,6 +65,13 @@ flowchart LR
 MCP tools are async-only, so the backend runs them on a dedicated asyncio event loop in a
 background thread, with a 300-second timeout.
 
+**PDF search (RAG):** an uploaded PDF is split into 1,000-character chunks (200 overlap),
+embedded with NVIDIA's `nemotron-3.5-embed-1b`, and stored in an in-memory vector store
+saved under `rag_store/<thread_id>/`. When you ask about it, the model calls `rag_tool`,
+which returns the 4 most similar passages with file name and page. The tool takes the chat's
+`thread_id` from the run config rather than from the model, so a chat can only search its
+own documents.
+
 ---
 
 ## Project structure
@@ -72,6 +83,7 @@ chatbot/
 ├── requirements.txt
 ├── .env                      # API keys (not committed)
 ├── chatbot.db                # Conversation history (created automatically, not committed)
+├── rag_store/                # Uploaded-PDF vector stores, one folder per chat (not committed)
 └── notebooks/                # Learning notebooks (reference only, not used by the app)
     ├── base_chatbot.ipynb               # A basic LangGraph chatbot
     ├── chatbot_with_persistence.ipynb   # Adding checkpoint persistence
@@ -110,6 +122,9 @@ Create a `.env` file in the project root:
 
 ```env
 NVIDIA_API_KEY=your-nvidia-api-key
+
+# Optional: embedding model for PDF search (default: nvidia/nemotron-3.5-embed-1b)
+# NVIDIA_EMBED_MODEL=nvidia/nemotron-3.5-embed-1b
 
 # Optional: LangSmith tracing
 LANGCHAIN_TRACING_V2=true
@@ -158,6 +173,7 @@ Then open the URL Streamlit prints, usually http://localhost:8501.
 - *"Add an expense of 450 for groceries today"* / *"Summarize my expenses for December"*
 - *"Generate a video of a circle turning into a square"*
 - *"Make a video to visualize eigenvalues and eigenvectors"*
+- After uploading a PDF: *"Summarize this document"* / *"What does my PDF say about the deadline?"*
 
 ---
 
@@ -170,6 +186,8 @@ Then open the URL Streamlit prints, usually http://localhost:8501.
 | Video renders but doesn't appear in chat | The tool result must contain the absolute `.mp4` path, and the file must exist on the machine running Streamlit. |
 | Model says recent dates are "in the future" | The model doesn't know today's date. The backend adds it as a system message on every call; make sure that code is present. |
 | Replies are cut off mid-sentence | Increase `max_tokens` on `ChatNVIDIA` (default is 1024; this project uses 8192). |
+| PDF upload says "No text found" | The PDF is a scanned image with no text layer. Run it through OCR first. |
+| PDF upload fails with `[410] Gone` | NVIDIA retired the embedding model. Pick a current one from the [model catalog](https://build.nvidia.com) and set `NVIDIA_EMBED_MODEL` in `.env`. Then re-upload, since stored vectors only work with the model that made them. |
 | DuckDuckGo search fails | The search service is rate-limited or unreachable. The tool retries, then returns a friendly error. |
 
 ---
