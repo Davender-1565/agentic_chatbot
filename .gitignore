@@ -6,3 +6,5 @@ __pycache__/
 
 chatbot.db
 chatbot.db-*
+
+rag_store/

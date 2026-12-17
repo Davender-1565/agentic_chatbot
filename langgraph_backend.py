@@ -22,6 +22,15 @@ import requests
 import asyncio
 import threading
 import time
+import json
+import re
+import tempfile
+from typing import Optional
+from langchain_core.runnables import RunnableConfig
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader
 
 load_dotenv()
 
@@ -119,6 +128,150 @@ def get_stock_price(symbol: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# RAG: chat with uploaded PDFs (one vector store per chat thread)
+# ---------------------------------------------------------------------------
+# Adapted from the tutor's FAISS + OpenAI version:
+# - NVIDIA embeddings instead of OpenAI (same API key as the chat model).
+#   Override the model with NVIDIA_EMBED_MODEL in .env if this one is retired.
+# - InMemoryVectorStore instead of FAISS (faiss-cpu has no wheel for Python 3.15);
+#   it is saved to rag_store/<thread_id>/ so documents survive an app restart.
+# - The tool reads thread_id from the run config instead of trusting the LLM
+#   to pass it, so the model can never query another chat's documents.
+# - Several PDFs per chat are supported: each upload is added to the store.
+RAG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rag_store")
+EMBED_MODEL = os.getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b")
+
+_embeddings = None
+_THREAD_STORES: dict[str, InMemoryVectorStore] = {}
+_RAG_LOCK = threading.Lock()
+
+
+def _get_embeddings() -> NVIDIAEmbeddings:
+    global _embeddings
+    if _embeddings is None:
+        _embeddings = NVIDIAEmbeddings(
+            model=EMBED_MODEL,
+            truncate="END",
+            api_key=os.getenv("NVIDIA_API_KEY"),
+        )
+    return _embeddings
+
+
+def _thread_dir(thread_id) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(thread_id))
+    return os.path.join(RAG_DIR, safe)
+
+
+def thread_document_metadata(thread_id) -> dict:
+    """{'files': [{'filename', 'pages', 'chunks'}, ...]} for a thread, or {}."""
+    path = os.path.join(_thread_dir(thread_id), "meta.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def thread_has_document(thread_id) -> bool:
+    return bool(thread_document_metadata(thread_id).get("files"))
+
+
+def _get_store(thread_id) -> Optional[InMemoryVectorStore]:
+    """Return the thread's vector store, loading it from disk if needed."""
+    key = str(thread_id)
+    with _RAG_LOCK:
+        if key in _THREAD_STORES:
+            return _THREAD_STORES[key]
+        path = os.path.join(_thread_dir(key), "store.json")
+        if os.path.exists(path):
+            store = InMemoryVectorStore.load(path, _get_embeddings())
+            _THREAD_STORES[key] = store
+            return store
+    return None
+
+
+def ingest_pdf(file_bytes: bytes, thread_id, filename: Optional[str] = None) -> dict:
+    """Split a PDF into chunks, embed them and add them to the thread's store.
+
+    Returns a summary dict for the UI: {'filename', 'pages', 'chunks'}.
+    """
+    if not file_bytes:
+        raise ValueError("No bytes received for ingestion.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+        temp_file.write(file_bytes)
+        temp_path = temp_file.name
+
+    try:
+        docs = PyPDFLoader(temp_path).load()
+        if not docs:
+            raise ValueError("The PDF has no readable pages.")
+        name = filename or os.path.basename(temp_path)
+        for d in docs:
+            d.metadata["source"] = name  # not the temp path
+
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000, chunk_overlap=200, separators=["\n\n", "\n", " ", ""]
+        )
+        chunks = [c for c in splitter.split_documents(docs) if c.page_content.strip()]
+        if not chunks:
+            raise ValueError(
+                "No text found in the PDF (it may be a scanned image without a text layer)."
+            )
+
+        key = str(thread_id)
+        store = _get_store(key) or InMemoryVectorStore(_get_embeddings())
+        store.add_documents(chunks)
+
+        summary = {"filename": name, "pages": len(docs), "chunks": len(chunks)}
+        with _RAG_LOCK:
+            _THREAD_STORES[key] = store
+            os.makedirs(_thread_dir(key), exist_ok=True)
+            store.dump(os.path.join(_thread_dir(key), "store.json"))
+            meta = thread_document_metadata(key) or {"files": []}
+            meta["files"] = [f for f in meta["files"] if f["filename"] != name] + [summary]
+            with open(os.path.join(_thread_dir(key), "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2)
+        return summary
+    finally:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+
+@tool
+def rag_tool(query: str, config: RunnableConfig) -> dict:
+    """
+    Search the PDF document(s) the user uploaded to THIS chat and return the
+    most relevant passages with file name and page number.
+    Use it for any question about the uploaded document's content.
+    Pass a focused search query (keywords or a short question).
+    """
+    # `config` is injected by LangChain (not visible to the LLM): the chat's
+    # thread_id comes from the run, so the model cannot pick another thread.
+    thread_id = (config or {}).get("configurable", {}).get("thread_id")
+    store = _get_store(thread_id) if thread_id else None
+    if store is None:
+        return {
+            "error": "No document indexed for this chat. Ask the user to upload a PDF in the sidebar.",
+            "query": query,
+        }
+
+    results = store.similarity_search(query, k=4)
+    return {
+        "query": query,
+        "passages": [
+            {
+                "file": d.metadata.get("source"),
+                "page": (d.metadata.get("page") or 0) + 1,  # PyPDF pages are 0-based
+                "text": d.page_content,
+            }
+            for d in results
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
 # LLM
 # ---------------------------------------------------------------------------
 nvidia_api_key = os.getenv("NVIDIA_API_KEY")
@@ -163,7 +316,7 @@ def load_mcp_tools() -> list[BaseTool]:
 
 mcp_tools = load_mcp_tools()
 
-tools = [duckduckgo_search, get_stock_price, calculator, *mcp_tools]
+tools = [duckduckgo_search, get_stock_price, calculator, rag_tool, *mcp_tools]
 llm_with_tools = llm.bind_tools(tools) if tools else llm
 
 print(f"\n[INFO] Total tools bound to LLM: {len(tools)}")
@@ -199,7 +352,7 @@ class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-async def chat_node(state: ChatState):
+async def chat_node(state: ChatState, config: RunnableConfig):
     """ LLM node that may answer or request a tool call """
     messages = state['messages']
     # response =llm_with_tools.invoke(messages)
@@ -220,6 +373,7 @@ async def chat_node(state: ChatState):
         "Treat this as the real present date. Your training data may be older, so "
         "do not assume an earlier year; events dated before today are in the past, "
         "and recent dates in tool results are real, not future or simulated."
+        + _rag_instructions(config)
     ))
     response = await llm_with_tools.ainvoke([system_msg, *messages])
 
@@ -244,6 +398,24 @@ async def chat_node(state: ChatState):
     return {"messages": [response], **extra_kwargs}
     # -------------------------------------------------------------------------------
 
+def _rag_instructions(config) -> str:
+    """Tell the model whether this chat has uploaded PDFs (adapted from the tutor's system prompt)."""
+    thread_id = (config or {}).get("configurable", {}).get("thread_id")
+    files = thread_document_metadata(thread_id).get("files", []) if thread_id else []
+    if files:
+        names = ", ".join(f"'{f['filename']}'" for f in files)
+        return (
+            f"\n\nThe user has uploaded these PDF documents to this chat: {names}. "
+            "For any question about them, call `rag_tool` with a focused search query "
+            "and answer from the returned passages, citing file and page. If the "
+            "passages don't contain the answer, say so instead of guessing."
+        )
+    return (
+        "\n\nNo PDF is uploaded in this chat. If the user asks about a document, "
+        "ask them to upload the PDF in the sidebar first."
+    )
+
+
 tool_node = ToolNode(tools) if tools else None
 
 # ---------------------------------------------------------------------------
@@ -254,14 +426,17 @@ _MCP_THREAD = threading.Thread(target=_MCP_LOOP.run_forever, daemon=True)
 _MCP_THREAD.start()
 
 
-def _call_mcp_tool(tool_obj, args):
-    """Call tool.ainvoke() on the dedicated MCP loop, avoiding deadlocks."""
-    future = asyncio.run_coroutine_threadsafe(tool_obj.ainvoke(args), _MCP_LOOP)
+def _call_mcp_tool(tool_obj, args, config=None):
+    """Call tool.ainvoke() on the dedicated MCP loop, avoiding deadlocks.
+
+    `config` carries the thread_id to tools that need it (rag_tool).
+    """
+    future = asyncio.run_coroutine_threadsafe(tool_obj.ainvoke(args, config=config), _MCP_LOOP)
     return future.result(timeout=300)  # 5 minute timeout (manim server caps renders at 240s)
 
 
 # Custom async tool node that properly awaits async MCP tools
-async def async_tool_node(state: ChatState):
+async def async_tool_node(state: ChatState, config: RunnableConfig):
     """Execute tool calls from the last AI message.
 
     MCP tools from langchain-mcp-adapters are async-only and use stdio
@@ -301,8 +476,13 @@ async def async_tool_node(state: ChatState):
             # Call ainvoke on the dedicated MCP loop via thread-safe future
             try:
                 loop = _asyncio.get_event_loop()
+                # Pass only the thread_id (not the whole graph config with its
+                # callbacks), since the tool runs on a different event loop.
+                tool_config = {"configurable": {
+                    "thread_id": (config or {}).get("configurable", {}).get("thread_id")
+                }}
                 result = await loop.run_in_executor(
-                    None, _call_mcp_tool, tool_obj, args
+                    None, _call_mcp_tool, tool_obj, args, tool_config
                 )
                 result_str = str(result)
                 print(f"    Result: {result_str[:500]}...")

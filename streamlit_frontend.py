@@ -1,5 +1,11 @@
 import streamlit as st
-from langgraph_backend import chatbot, retrieve_all_threads, submit_async_task
+from langgraph_backend import (
+    chatbot,
+    retrieve_all_threads,
+    submit_async_task,
+    ingest_pdf,
+    thread_document_metadata,
+)
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 import uuid
 import queue
@@ -70,6 +76,42 @@ st.sidebar.title('Langgraph MCP Chatbot')
 if st.sidebar.button('New chat'):
     reset_chat()
 
+# --- PDF upload for RAG (adapted from the tutor's streamlit_rag_frontend.py) ---
+# Each chat has its own documents; the backend stores them in rag_store/<thread_id>/.
+_tid = str(st.session_state['thread_id'])
+_doc_files = thread_document_metadata(_tid).get('files', [])
+
+st.sidebar.subheader('Documents in this chat')
+uploaded_pdf = st.sidebar.file_uploader(
+    'Upload a PDF to ask questions about it',
+    type=['pdf'],
+    key=f"pdf_uploader_{_tid}",  # per-thread key: switching chats clears the widget
+)
+if uploaded_pdf is not None:
+    _already = any(f['filename'] == uploaded_pdf.name for f in _doc_files)
+    if not _already:
+        with st.sidebar.status(f"Indexing `{uploaded_pdf.name}` …", expanded=True) as _box:
+            try:
+                summary = ingest_pdf(
+                    uploaded_pdf.getvalue(),
+                    thread_id=_tid,
+                    filename=uploaded_pdf.name,
+                )
+                _doc_files = thread_document_metadata(_tid).get('files', [])
+                _box.update(
+                    label=f"Indexed `{summary['filename']}` "
+                          f"({summary['chunks']} chunks, {summary['pages']} pages)",
+                    state="complete", expanded=False,
+                )
+            except Exception as e:
+                _box.update(label=f"Could not index PDF: {e}", state="error", expanded=True)
+
+if _doc_files:
+    for f in _doc_files:
+        st.sidebar.success(f"📄 {f['filename']} · {f['pages']} pages · {f['chunks']} chunks")
+else:
+    st.sidebar.caption('No PDF in this chat yet.')
+
 st.sidebar.header('My conversations')
 for thread_id in st.session_state['chat_threads'][::-1]:
     # get_thread_label now fetches from backend if not cached (handles page refresh)
@@ -87,6 +129,7 @@ for thread_id in st.session_state['chat_threads'][::-1]:
             temp_messages.append({'role': role, 'content': msg.content})
             
         st.session_state['message_history'] = temp_messages
+        st.rerun()  # redraw so the sidebar shows this chat's documents
 
 # loading the conversation history
 for message in st.session_state['message_history']:
@@ -104,7 +147,7 @@ for message in st.session_state['message_history']:
 #{'role': 'user', 'content': 'Hi'}
 #{'role': 'assistant', 'content': 'Hello'}
 
-user_input = st.chat_input('Type here') 
+user_input = st.chat_input('Ask anything, or ask about your uploaded PDF') 
 
 if user_input:
 
